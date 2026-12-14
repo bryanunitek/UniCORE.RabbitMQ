@@ -101,7 +101,10 @@
 
 -ifdef(TEST).
 -export([filter_promotable/2,
-         ra_machine_config/1]).
+         ra_machine_config/1,
+         run_leader_health_check/6,
+         wait_for_leader_health_checks/3,
+         electable_members/2]).
 -endif.
 
 -import(rabbit_queue_type_util, [args_policy_lookup/3,
@@ -181,6 +184,7 @@
 %% when to take a checkpoint
 -define(MIN_CHECKPOINT_INTERVAL, 64).
 -define(LEADER_HEALTH_CHECK_TIMEOUT, 5_000).
+-define(LEADER_HEALTH_CHECK_QUEUE_TIMEOUT, 15_000).
 -define(GLOBAL_LEADER_HEALTH_CHECK_TIMEOUT, 60_000).
 -define(RA_MEMBERS_TIMEOUT, 30_000).
 
@@ -358,8 +362,13 @@ start_cluster(Q) ->
                  {error, {too_long, N}} ->
                      rabbit_data_coercion:to_atom(ra:new_uid(N))
              end,
+    Placement = rabbit_queue_location:select_placement(Q, QuorumSize),
+    Members = rabbit_queue_location:members(Placement),
+    MacVersions = machine_versions(Members),
+    MinVersion = min_version(MacVersions),
     {LeaderNode, FollowerNodes} =
-        rabbit_queue_location:select_leader_and_followers(Q, QuorumSize),
+        rabbit_queue_location:select_leader(electable_members(Members, MacVersions),
+                                            Placement),
     LeaderId = {RaName, LeaderNode},
     NewQ0 = amqqueue:set_pid(Q, LeaderId),
     NewQ1 = case rabbit_feature_flags:is_enabled(track_qq_members_uids) of
@@ -372,8 +381,6 @@ start_cluster(Q) ->
                     amqqueue:set_type_state(NewQ0,
                                             #{nodes => UIDs})
             end,
-
-    MinVersion = min_machine_version(FollowerNodes),
 
     ?LOG_DEBUG("Will start up to ~w replicas for quorum ~ts with "
                      "leader on node '~ts', initial machine version ~b",
@@ -974,10 +981,11 @@ system_recover(quorum_queues) ->
     end.
 
 maybe_apply_policies(Q, #{config := CurrentConfig}) ->
-    NewPolicyConfig = gather_policy_config(Q, false),
-
-    RelevantKeys = maps:keys(NewPolicyConfig),
-    CurrentPolicyConfig = maps:with(RelevantKeys, CurrentConfig),
+    %% Older machine versions do not report every key, e.g. version 7
+    %% has no `delayed_retry`, so only compare the keys both sides have.
+    NewPolicyConfig = maps:with(maps:keys(CurrentConfig),
+                                gather_policy_config(Q, false)),
+    CurrentPolicyConfig = maps:with(maps:keys(NewPolicyConfig), CurrentConfig),
 
     %% Canonicalize delivery_limit for comparison: map any negative value to undefined.
     %% rabbit_fifo normalizes negative delivery limits to undefined internally, but
@@ -1925,7 +1933,7 @@ maybe_grow(Q, Node, Membership, Size) ->
 
 maybe_grow(Q, Node, Membership, Size, QNodes) ->
     QName = amqqueue:get_name(Q),
-    {ok, RaName} = qname_to_internal_name(QName),
+    {RaName, _} = amqqueue:get_pid(Q),
     case rabbit_queue_type_ra:all_members_stable(RaName, QNodes) of
         true ->
             ?LOG_INFO("~ts: adding a new member (replica) on node ~w",
@@ -2406,9 +2414,25 @@ format_ra_event(ServerId, Evt, QRef) ->
     {'$gen_cast', {queue_event, QRef, {ServerId, Evt}}}.
 
 min_machine_version(Nodes) ->
-    Versions = [V || {ok, V} <- erpc:multicall(Nodes, rabbit_fifo, version, [],
-                                               ?RPC_TIMEOUT)],
-    lists:min([rabbit_fifo:version() | Versions]).
+    min_version(machine_versions(Nodes)).
+
+min_version(MachineVersions) ->
+    lists:min([rabbit_fifo:version() | maps:values(MachineVersions)]).
+
+machine_versions(Nodes) ->
+    Results = erpc:multicall(Nodes, rabbit_fifo, version, [], ?RPC_TIMEOUT),
+    #{N => V || {N, {ok, V}} <- lists:zip(Nodes, Results)}.
+
+%% On a new cluster, a Ra member only grants a pre-vote to a candidate whose
+%% machine version is not newer than its own, so a leader needs a majority of
+%% members on its version or a newer one to be elected.
+-spec electable_members([node(),...], #{node() => non_neg_integer()}) -> [node()].
+electable_members(Members, MachineVersions) ->
+    Quorum = length(Members) div 2 + 1,
+    [N || N <- Members,
+          is_map_key(N, MachineVersions),
+          length([V || _ := V <- MachineVersions,
+                       V >= map_get(N, MachineVersions)]) >= Quorum].
 
 make_ra_conf(Q, ServerId, Membership, MacVersion)
   when is_integer(MacVersion) ->
@@ -2747,9 +2771,9 @@ file_handle_release_reservation() ->
     ok.
 
 leader_health_check(QueueNameOrRegEx, VHost) ->
-    %% Set a process limit threshold to 20% of ErlangVM process limit, beyond which
+    %% Set a process limit threshold to 30% of ErlangVM process limit, beyond which
     %% we cannot spawn any new processes for executing QQ leader health checks.
-    ProcessLimitThreshold = round(0.2 * erlang:system_info(process_limit)),
+    ProcessLimitThreshold = round(0.3 * erlang:system_info(process_limit)),
 
     leader_health_check(QueueNameOrRegEx, VHost, ProcessLimitThreshold).
 
@@ -2761,47 +2785,104 @@ leader_health_check(QueueNameOrRegEx, VHost, ProcessLimitThreshold) ->
             VHost when is_binary(VHost) ->
                 rabbit_db_queue:get_all_by_type_and_vhost(?MODULE, VHost)
         end,
-    check_process_limit_safety(length(Qs), ProcessLimitThreshold),
+    Checks = [begin
+                  {ClusterName, LeaderNode} = amqqueue:get_pid(Q),
+                  Members = [{ClusterName, N} || N <- [LeaderNode | lists:delete(LeaderNode, get_nodes(Q))]],
+                  {QResource, Members}
+              end || Q <- Qs,
+                     amqqueue:get_type(Q) == ?MODULE,
+                     {resource, _, queue, QueueName} = QResource <- [amqqueue:get_name(Q)],
+                     rabbit_re:run(QueueName, QueueNameOrRegEx) =:= match],
+    %% Followers are only queried when the leader does not reply, so the
+    %% estimate covers the per-queue process and the leader query.
+    check_process_limit_safety(2 * length(Checks), ProcessLimitThreshold),
     ParentPID = self(),
     HealthCheckRef = make_ref(),
-    HealthCheckPids =
-        lists:flatten(
-            [begin
-                {resource, _VHostN, queue, QueueName} = QResource = amqqueue:get_name(Q),
-                case rabbit_re:run(QueueName, QueueNameOrRegEx) of
-                    match ->
-                        {ClusterName, LeaderNode} = amqqueue:get_pid(Q),
-                        Members = [{ClusterName, N} || N <- [LeaderNode | lists:delete(LeaderNode, get_nodes(Q))]],
-                        _Pid = spawn(fun() -> run_leader_health_check(Members, QResource, HealthCheckRef, ParentPID) end);
-                    _ ->
-                        []
-                end
-            end || Q <- Qs, amqqueue:get_type(Q) == ?MODULE]),
-    Result = wait_for_leader_health_checks(HealthCheckRef, length(HealthCheckPids), []),
+    Pending =
+        maps:from_list(
+          [begin
+               _ = spawn(fun() -> run_leader_health_check(Members, QResource, HealthCheckRef, ParentPID) end),
+               {QResource, true}
+           end || {QResource, Members} <- Checks]),
+    Result = wait_for_leader_health_checks(HealthCheckRef, Pending, ?GLOBAL_LEADER_HEALTH_CHECK_TIMEOUT),
     _ = spawn(fun() -> maybe_log_leader_health_check_result(Result) end),
     Result.
 
 run_leader_health_check(Members, QResource, HealthCheckRef, From) ->
+    run_leader_health_check(Members, QResource, HealthCheckRef, From,
+                            ?LEADER_HEALTH_CHECK_TIMEOUT,
+                            ?LEADER_HEALTH_CHECK_QUEUE_TIMEOUT).
+
+run_leader_health_check([Leader | Others], QResource, HealthCheckRef, From,
+                        CheckTimeout, Timeout) ->
+    Now = erlang:monotonic_time(millisecond),
+    Deadline = Now + Timeout,
     %% Followers redirect the query to their known leader, so only a leader replies.
-    _ =
-        case ra:members(Members, ?LEADER_HEALTH_CHECK_TIMEOUT) of
-            {ok, _, _} ->
-                From ! {ok, HealthCheckRef, QResource};
-            _ ->
-                From ! {error, HealthCheckRef, QResource}
-        end,
+    %% The remaining members are queried in parallel so that the time taken
+    %% does not grow with the number of members.
+    Tag = case query_members([Leader], CheckTimeout, min(Deadline, Now + CheckTimeout)) of
+              ok -> ok;
+              error -> query_members(Others, CheckTimeout, Deadline)
+          end,
+    From ! {Tag, HealthCheckRef, QResource},
     ok.
 
-wait_for_leader_health_checks(_Ref, 0, UnhealthyAcc) -> UnhealthyAcc;
-wait_for_leader_health_checks(Ref, N, UnhealthyAcc) ->
+query_members([], _CheckTimeout, _Deadline) ->
+    error;
+query_members(ServerIds, CheckTimeout, Deadline) ->
+    CheckPIDs = maps:from_list(
+                [begin
+                     {Pid, MRef} = spawn_monitor(
+                                     fun() ->
+                                             case ra:members(ServerId, CheckTimeout) of
+                                                 {ok, _, _} -> exit(healthy);
+                                                 _ -> ok
+                                             end
+                                     end),
+                     {MRef, Pid}
+                 end || ServerId <- ServerIds]),
+    await_members(CheckPIDs, Deadline).
+
+await_members(CheckPIDs, _Deadline) when map_size(CheckPIDs) =:= 0 ->
+    error;
+await_members(CheckPIDs, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {ok, Ref, _QResource} ->
-            wait_for_leader_health_checks(Ref, N - 1, UnhealthyAcc);
-        {error, Ref, QResource} ->
-            wait_for_leader_health_checks(Ref, N - 1, [amqqueue:to_printable(QResource, ?MODULE) | UnhealthyAcc])
-    after
-        ?GLOBAL_LEADER_HEALTH_CHECK_TIMEOUT ->
-            UnhealthyAcc
+        {'DOWN', MRef, process, _, healthy} when is_map_key(MRef, CheckPIDs) ->
+            stop_member_queries(maps:remove(MRef, CheckPIDs)),
+            ok;
+        {'DOWN', MRef, process, _, _} when is_map_key(MRef, CheckPIDs) ->
+            await_members(maps:remove(MRef, CheckPIDs), Deadline)
+    after Timeout ->
+            stop_member_queries(CheckPIDs),
+            error
+    end.
+
+stop_member_queries(CheckPIDs) ->
+    maps:foreach(fun(MRef, Pid) ->
+                         erlang:demonitor(MRef, [flush]),
+                         exit(Pid, kill)
+                 end, CheckPIDs).
+
+wait_for_leader_health_checks(Ref, Pending, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_leader_health_checks(Ref, Pending, Deadline, []).
+
+wait_for_leader_health_checks(_Ref, Pending, _Deadline, UnhealthyAcc)
+  when map_size(Pending) =:= 0 ->
+    UnhealthyAcc;
+wait_for_leader_health_checks(Ref, Pending, Deadline, UnhealthyAcc) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {ok, Ref, QResource} when is_map_key(QResource, Pending) ->
+            wait_for_leader_health_checks(Ref, maps:remove(QResource, Pending),
+                                          Deadline, UnhealthyAcc);
+        {error, Ref, QResource} when is_map_key(QResource, Pending) ->
+            wait_for_leader_health_checks(Ref, maps:remove(QResource, Pending), Deadline,
+                                          [amqqueue:to_printable(QResource, ?MODULE) | UnhealthyAcc])
+    after Timeout ->
+            [amqqueue:to_printable(QResource, ?MODULE)
+             || QResource <- maps:keys(Pending)] ++ UnhealthyAcc
     end.
 
 check_process_limit_safety(QCount, ProcessLimitThreshold) ->

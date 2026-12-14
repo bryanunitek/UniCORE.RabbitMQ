@@ -71,7 +71,9 @@ groups() ->
                                             delete_member,
                                             delete_member_not_a_member,
                                             delete_member_member_already_deleted,
-                                            node_removal_is_quorum_critical]
+                                            long_name_member_management,
+                                            node_removal_is_quorum_critical,
+                                            declare_elects_leader_without_election_timeout]
                        ++ memory_tests()},
                       {cluster_size_3, [], [
                                             cleanup_data_dir,
@@ -423,6 +425,9 @@ init_per_testcase(Testcase, Config) ->
         leader_locator_balanced_random_maintenance when IsMixed ->
             {skip, "leader_locator_balanced_random_maintenance isn't mixed versions compatible because "
              "delete_declare isn't mixed versions reliable"};
+        leader_health_check_node_without_replica when IsMixed ->
+            {skip, "leader_health_check_node_without_replica isn't mixed "
+             "versions compatible"};
         leadership_takeover when not SameKhepriMacVers ->
             {skip, "leadership_takeover will fail with a mix of Khepri state "
              "machine versions"};
@@ -4037,6 +4042,51 @@ delete_member_member_already_deleted(Config) ->
       Config, Server, <<"/">>, QQ, 1),
     ok.
 
+%% A combined name (virtual host plus queue name) over 255 bytes does not fit
+%% in an atom, so the Ra cluster name is generated at declaration time rather
+%% than derived from the queue name.
+long_name_member_management(Config) ->
+    Servers = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    [Server | _] = Servers,
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server),
+    QQ = binary:copy(<<"q">>, 255),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>},
+                                  {<<"x-quorum-initial-group-size">>, long, 1}])),
+    ?assertMatch({error, {too_long, _}},
+                 rabbit_queue_type_util:qname_to_internal_name(
+                   rabbit_misc:r(<<"/">>, queue, QQ))),
+    queue_utils:assert_number_of_replicas(Config, Server, <<"/">>, QQ, 1),
+
+    {ok, Q} = rabbit_ct_broker_helpers:rpc(Config, Server, rabbit_amqqueue,
+                                           lookup, [QQ, <<"/">>]),
+    {RaName, _} = amqqueue:get_pid(Q),
+    [Member] = rabbit_queue_type:get_nodes(Q),
+    [NonMember] = Servers -- [Member],
+
+    %% rabbitmq-queues grow
+    ?assertMatch([{_, {ok, 2}}],
+                 rpc:call(Server, rabbit_quorum_queue, grow,
+                          [NonMember, <<"/">>, QQ, all])),
+    queue_utils:assert_number_of_replicas(Config, Server, <<"/">>, QQ, 2),
+    ?awaitMatch(true,
+                rpc:call(Server, rabbit_queue_type_ra, all_members_stable,
+                         [RaName, Servers]),
+                ?DEFAULT_AWAIT),
+
+    %% rabbitmq-diagnostics observer
+    ?awaitMatch({[_ | _], undefined},
+                rpc:call(Server, rabbit_observer_cli_quorum_queues, sheet_body,
+                         [undefined]),
+                ?DEFAULT_AWAIT),
+
+    %% rabbitmq-queues shrink
+    ?assertMatch([{_, {ok, 1}}],
+                 rpc:call(Server, rabbit_queue_type_ra, delete_members,
+                          [<<"/">>, QQ, NonMember, all])),
+    queue_utils:assert_number_of_replicas(Config, Server, <<"/">>, QQ, 1),
+    ok.
+
 delete_member_during_node_down(Config) ->
     [DownServer, Server, Remove] = Servers = rabbit_ct_broker_helpers:get_node_configs(
                                                Config, nodename),
@@ -4071,6 +4121,25 @@ node_removal_is_quorum_critical(Config) ->
          Qs = rpc:call(S, rabbit_quorum_queue, list_with_minimum_quorum, []),
          ?assertEqual([QName], queue_names(Qs))
      end || S <- Servers].
+
+declare_elects_leader_without_election_timeout(Config) ->
+    [Server0, Server1] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),
+    Ch = rabbit_ct_client_helpers:open_channel(Config, Server0),
+    QQ = ?config(queue_name, Config),
+    ?assertEqual({'queue.declare_ok', QQ, 0, 0},
+                 declare(Ch, QQ, [{<<"x-queue-type">>, longstr, <<"quorum">>}])),
+    Vsn0 = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_fifo, version, []),
+    Vsn1 = rabbit_ct_broker_helpers:rpc(Config, 1, rabbit_fifo, version, []),
+    Leader = case Vsn0 > Vsn1 of
+                 true -> Server1;
+                 false -> Server0
+             end,
+    ?assertMatch({ok, _, {_, Leader}}, ra:members({ra_name(QQ), Server0})),
+    [NonLeader] = [Server0, Server1] -- [Leader],
+    ?assertEqual(#{pre_vote_elections => 0},
+                 rabbit_ct_broker_helpers:rpc(
+                   Config, NonLeader, ra_counters, counters,
+                   [{ra_name(QQ), NonLeader}, [pre_vote_elections]])).
 
 node_removal_is_not_quorum_critical(Config) ->
     [Server | _] = rabbit_ct_broker_helpers:get_node_configs(Config, nodename),

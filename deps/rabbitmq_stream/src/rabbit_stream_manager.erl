@@ -107,7 +107,8 @@ create_super_stream(VirtualHost,
                     Arguments,
                     BindingKeys,
                     Username) ->
-    case validate_super_stream_creation(VirtualHost, Name, Partitions, BindingKeys) of
+    case validate_super_stream_creation(VirtualHost, Name, Partitions, BindingKeys,
+                                        Arguments) of
         {error, Reason} ->
             {error, Reason};
         ok ->
@@ -396,13 +397,10 @@ partition_index(VirtualHost, SuperStream, Stream) ->
             Bindings ->
                 Binding = lists:nth(1, Bindings),
                 #binding{args = Args} = Binding,
-                case rabbit_misc:table_lookup(Args,
-                                              <<"x-stream-partition-order">>)
-                of
-                    {_, Order} ->
-                        Index = rabbit_data_coercion:to_integer(Order),
+                case rabbit_stream_utils:partition_order(Args) of
+                    Index when is_integer(Index) ->
                         {ok, Index};
-                    _ ->
+                    undefined ->
                         Pattern = <<"-">>,
                         Size = byte_size(Pattern),
                         case string:find(Stream, Pattern, trailing) of
@@ -504,6 +502,16 @@ stream_queue_arguments(ArgumentsAcc, _Arguments) ->
 
 validate_stream_queue_arguments([]) ->
     ok;
+validate_stream_queue_arguments([{<<"x-max-age">>, longstr, MaxAge} | T])
+  when is_binary(MaxAge) andalso byte_size(MaxAge) =< ?MAX_AGE_ARG_BYTES ->
+    case rabbit_amqqueue:check_max_age(MaxAge) of
+        {error, _} ->
+            error;
+        _ ->
+            validate_stream_queue_arguments(T)
+    end;
+validate_stream_queue_arguments([{<<"x-max-age">>, _, _} | _]) ->
+    error;
 validate_stream_queue_arguments([{<<"x-initial-cluster-size">>, long,
                                   ClusterSize}
                                  | _])
@@ -620,9 +628,8 @@ do_create_stream(VirtualHost, Reference, StreamQueueArguments, Username) ->
             case ExitError of
                 % likely a problem of inequivalent args on an existing stream
                 {amqp_error, precondition_failed, M, _} ->
-                    ?LOG_INFO("Error while creating ~tp stream, "
-                                    ++ M,
-                                    [Reference]),
+                    ?LOG_INFO("Error while creating ~tp stream, ~ts",
+                              [Reference, M]),
                     {error, validation_failed};
                 E ->
                     ?LOG_WARNING("Error while creating ~tp stream, ~tp",
@@ -658,11 +665,12 @@ super_stream_partitions(VirtualHost, SuperStream) ->
             {error, stream_not_found}
     end.
 
-validate_super_stream_creation(_VirtualHost, _Name, Partitions, BindingKeys)
+validate_super_stream_creation(_VirtualHost, _Name, Partitions, BindingKeys, _Arguments)
   when length(Partitions) =/= length(BindingKeys) ->
     {error, {validation_failed, "There must be the same number of partitions and binding keys"}};
-validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys) ->
+validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys, Arguments) ->
     maybe
+        ok ?= validate_super_stream_arguments(Arguments),
         ok ?= validate_super_stream_partitions(Partitions),
         ok ?= validate_super_stream_max_partitions(Partitions),
         ok ?= case rabbit_vhost_limit:would_exceed_queue_limit(length(Partitions), VirtualHost) of
@@ -689,6 +697,16 @@ validate_super_stream_creation(VirtualHost, Name, Partitions, _BindingKeys) ->
                       ok
               end,
         ok ?= check_already_existing_queue(VirtualHost, Partitions)
+    end.
+
+validate_super_stream_arguments(Arguments) ->
+    StreamQueueArguments =
+        stream_queue_arguments(default_super_stream_arguments(Arguments)),
+    case validate_stream_queue_arguments(StreamQueueArguments) of
+        ok ->
+            ok;
+        error ->
+            {error, {validation_failed, "Invalid super stream arguments"}}
     end.
 
 validate_super_stream_partitions(Partitions) ->

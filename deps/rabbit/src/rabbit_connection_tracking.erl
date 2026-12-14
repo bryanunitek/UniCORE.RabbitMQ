@@ -17,7 +17,8 @@
 %%  * rabbit_event
 -behaviour(rabbit_tracking).
 
--export([update_tracked/1,
+-export([connection_created/1,
+         update_tracked/1,
          handle_cast/1,
          register_tracked/1,
          unregister_tracked/1,
@@ -39,6 +40,9 @@
 -export([count_local_tracked_items_in_vhost/1,
          count_local_tracked_items_of_user/1]).
 
+-export([close_connections_of_user_in_vhost/3,
+         close_local_connections_of_user_in_vhost/3]).
+
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("kernel/include/logger.hrl").
 
@@ -53,6 +57,16 @@
 %%
 %% API
 %%
+
+-spec connection_created(rabbit_event:event_props()) -> ok | {error, term()}.
+connection_created(Infos) ->
+    try register_tracked(tracked_connection_from_connection_created(Infos)) of
+        ok ->
+            rabbit_core_metrics:connection_created(self(), Infos),
+            rabbit_event:notify(connection_created, Infos)
+    catch
+        Class:Reason -> {error, {Class, Reason}}
+    end.
 
 %% Behaviour callbacks
 
@@ -107,7 +121,7 @@ handle_cast({connection_closed, Details}) ->
           %% [{name,<<"127.0.0.1:64078 -> 127.0.0.1:5672">>},
           %%  {pid,<0.1774.0>},
           %%  {node, rabbit@hostname}]
-          case take_tracked(rabbit_tracking:id(ThisNode, pget(name, Details))) of
+          case take_tracked(rabbit_tracking:id(ThisNode, pget(name, Details)), pget(pid, Details)) of
               %% Avoid scanning the channels table when possible
               [#tracked_connection{type = Type, protocol = Protocol}]
                 when Type =:= direct orelse Protocol =:= {0, 9, 1} ->
@@ -148,36 +162,70 @@ handle_cast({user_deleted, Details}) ->
     ?LOG_INFO("Closing all connections for user '~ts' because the user is being deleted", [Username]),
     shutdown_tracked_items(
         list_of_user(Username),
-        rabbit_misc:format("user '~ts' is deleted", [Username])).
+        rabbit_misc:format("user '~ts' is deleted", [Username]));
+handle_cast({permission_deleted, Details}) ->
+    Username = pget(user, Details),
+    VHost = pget(vhost, Details),
+    ?LOG_INFO("Closing all connections for user '~ts' in vhost '~ts' because "
+              "the user's permissions in that virtual host were cleared", [Username, VHost]),
+    shutdown_tracked_items(
+        [Conn || Conn = #tracked_connection{vhost = V} <- list_of_user(Username),
+                 V =:= VHost],
+        rabbit_misc:format("permissions of user '~ts' in vhost '~ts' were cleared",
+                           [Username, VHost])).
+
+-spec close_connections_of_user_in_vhost(rabbit_types:username(), rabbit_types:vhost(),
+                                         string()) -> ok.
+close_connections_of_user_in_vhost(Username, VHost, Message) ->
+    erpc:multicast(rabbit_nodes:list_running(), ?MODULE,
+                   close_local_connections_of_user_in_vhost, [Username, VHost, Message]).
+
+-spec close_local_connections_of_user_in_vhost(rabbit_types:username(), rabbit_types:vhost(),
+                                               string()) -> ok.
+close_local_connections_of_user_in_vhost(Username, VHost, Message) ->
+    %% Give peer metadata store replicas a moment to get the memo.
+    _ = rabbit_khepri:fence(30_000),
+    close_connections(
+      ets:match_object(?TRACKED_CONNECTION_TABLE,
+                       #tracked_connection{username = Username, vhost = VHost, _ = '_'}),
+      Message).
 
 -spec register_tracked(rabbit_types:tracked_connection()) -> ok.
 -dialyzer([{nowarn_function, [register_tracked/1]}]).
 
-register_tracked(#tracked_connection{username = Username, vhost = VHost, id = ConnId, node = Node} = Conn) when Node =:= node() ->
-    _ = case ets:lookup(?TRACKED_CONNECTION_TABLE, ConnId) of
-            []    ->
-            ets:insert(?TRACKED_CONNECTION_TABLE, Conn),
+register_tracked(#tracked_connection{username = Username, vhost = VHost, pid = Pid,
+                                     id = ConnId, node = Node} = Conn) when Node =:= node() ->
+    case lists:keymember(Pid, #tracked_connection.pid, ets:lookup(?TRACKED_CONNECTION_TABLE, ConnId)) of
+        true ->
+            ok;
+        false ->
             ets:update_counter(?TRACKED_CONNECTION_TABLE_PER_VHOST, VHost, 1, {VHost, 0}),
-            ets:update_counter(?TRACKED_CONNECTION_TABLE_PER_USER, Username, 1, {Username, 0});
-        [#tracked_connection{}] ->
+            try ets:update_counter(?TRACKED_CONNECTION_TABLE_PER_USER, Username, 1, {Username, 0})
+            catch error:Reason ->
+                decrement_counter(?TRACKED_CONNECTION_TABLE_PER_VHOST, VHost),
+                error(Reason)
+            end,
+            true = ets:insert(?TRACKED_CONNECTION_TABLE, Conn),
             ok
-    end,
-    ok.
+    end.
 
 -spec unregister_tracked(rabbit_types:tracked_connection_id()) -> ok.
 unregister_tracked(ConnId = {Node, _Name}) when Node =:= node() ->
-    _ = take_tracked(ConnId),
-    ok.
+    lists:foreach(fun remove_tracked/1, ets:lookup(?TRACKED_CONNECTION_TABLE, ConnId)).
 
-take_tracked(ConnId) ->
-    case ets:take(?TRACKED_CONNECTION_TABLE, ConnId) of
-        [] ->
+take_tracked(ConnId, Pid) ->
+    case lists:keyfind(Pid, #tracked_connection.pid, ets:lookup(?TRACKED_CONNECTION_TABLE, ConnId)) of
+        false ->
             [];
-        [#tracked_connection{vhost = VHost, username = Username}] = Conns ->
-            decrement_counter(?TRACKED_CONNECTION_TABLE_PER_USER, Username),
-            decrement_counter(?TRACKED_CONNECTION_TABLE_PER_VHOST, VHost),
-            Conns
+        Conn ->
+            remove_tracked(Conn),
+            [Conn]
     end.
+
+remove_tracked(#tracked_connection{vhost = VHost, username = Username} = Conn) ->
+    true = ets:delete_object(?TRACKED_CONNECTION_TABLE, Conn),
+    decrement_counter(?TRACKED_CONNECTION_TABLE_PER_USER, Username),
+    decrement_counter(?TRACKED_CONNECTION_TABLE_PER_VHOST, VHost).
 
 %% The counter does not exist any more if the user or the vhost has been deleted.
 decrement_counter(Table, Key) ->
@@ -219,7 +267,8 @@ ensure_tracked_tables_for_this_node() ->
     ensure_per_user_tracked_connections_table_for_this_node().
 
 ensure_tracked_connections_table_for_this_node() ->
-    _ = ets:new(?TRACKED_CONNECTION_TABLE, [named_table, public, {write_concurrency, true},
+    %% WebSocket streams on one HTTP/2 connection share the socket address.
+    _ = ets:new(?TRACKED_CONNECTION_TABLE, [named_table, public, bag, {write_concurrency, true},
                                         {keypos, #tracked_connection.id}]),
     ?LOG_INFO("Setting up a table for connection tracking on this node: ~tp",
               [?TRACKED_CONNECTION_TABLE]).
@@ -261,7 +310,7 @@ lookup(_, []) ->
 lookup(Name, [Node | Nodes]) when Node == node() ->
     case lookup_internal(Name, Node) of
         [] -> lookup(Name, Nodes);
-        [Row] -> Row
+        [Row | _] -> Row
     end;
 lookup(Name, [Node | Nodes]) ->
     case rabbit_misc:rpc_call(Node, ?MODULE, lookup, [Name, [Node]]) of

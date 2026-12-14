@@ -84,6 +84,7 @@ some_tests() ->
         users_protected_bulk_delete_test,
         exchanges_test,
         queues_test,
+        wrong_field_types_test,
         bindings_test,
         policy_test,
         policy_limits_test,
@@ -117,6 +118,7 @@ definitions_group3_tests() ->
 definitions_group4_tests() ->
     [
         definitions_vhost_test,
+        cluster_import_rejects_vhost_definitions,
         definitions_etag_test
     ].
 
@@ -222,6 +224,8 @@ all_tests() -> [
     definitions_multipart_body_size_limit_test,
     publish_accept_json_test,
     publish_fail_test,
+    publish_input_limits_test,
+    node_name_length_test,
     publish_base64_test,
     publish_unrouted_test,
     publish_memory_alarm_test,
@@ -1585,6 +1589,19 @@ exchanges_test(Config) ->
     http_get(Config, "/exchanges/badvhost", ?NOT_FOUND),
     passed.
 
+wrong_field_types_test(Config) ->
+    http_post(Config, "/exchanges/%2F/amq.default/publish",
+              [{properties, <<"x">>}, {routing_key, <<"q1">>},
+               {payload, <<"x">>}, {payload_encoding, <<"string">>}],
+              ?BAD_REQUEST),
+    http_put(Config, "/queues/%2F/wrong-types-q",
+             [{durable, true}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_post(Config, "/bindings/%2F/e/amq.topic/q/wrong-types-q",
+              [{routing_key, <<"k">>}, {arguments, <<"x">>}], ?BAD_REQUEST),
+    http_put(Config, "/users/wrong-types-user",
+             [{password, <<"p">>}, {tags, 123}], ?BAD_REQUEST),
+    ok.
+
 queues_test(Config) ->
     Good = [{durable, true}],
     http_get(Config, "/queues/%2F/foo", ?NOT_FOUND),
@@ -2699,6 +2716,14 @@ defs_vhost(Config, Key, URI0, Rep1, VHost1, VHost2, CreateMethod, Args,
     URI3 = create(Config, CreateMethod, Rep1(URI0, VHost2), Args),
     DeleteFun(URI3),
     passed.
+
+cluster_import_rejects_vhost_definitions(Config) ->
+    Definitions = #{queues => [#{name => <<"vhost-scoped-queue">>, durable => true}]},
+    {ok, {{_, ?BAD_REQUEST, _}, _, Body}} =
+        req(Config, 0, post, "/definitions", [auth_header("guest", "guest")],
+            format_for_upload(Definitions)),
+    ?assertMatch(#{error := <<"bad_request">>, reason := <<"invalid_definitions_file">>},
+                 decode_body(Body)).
 
 definitions_vhost_test(Config) ->
     %% Ensures that definitions can be exported/imported from a single virtual
@@ -4099,35 +4124,67 @@ publish_accept_json_test(Config) ->
     http_delete(Config, "/queues/%2F/publish_accept_json_test", {group, '2xx'}),
     passed.
 
+publish_input_limits_test(Config) ->
+    Msg = fun(RK, Props) ->
+                  [{routing_key,      RK},
+                   {properties,       Props},
+                   {payload,          <<"x">>},
+                   {payload_encoding, <<"string">>}]
+          end,
+    Path = "/exchanges/%2F/amq.default/publish",
+    http_post(Config, Path, Msg(binary:copy(<<"a">>, 256), #{}), ?BAD_REQUEST),
+    http_post(Config, Path, Msg(<<"q">>, #{headers => #{<<"CC">> => [binary:copy(<<"a">>, 16385)]}}),
+              ?BAD_REQUEST),
+    http_post(Config, Path, Msg(<<"q">>, #{headers => #{<<"BCC">> => [binary:copy(<<"a">>, 16385)]}}),
+              ?BAD_REQUEST),
+    http_post(Config, Path, Msg(binary:copy(<<"a">>, 255), #{}), ?OK),
+    passed.
+
+node_name_length_test(Config) ->
+    http_put(Config, "/exchanges/%2F/node_name_length_x",
+             [{type, <<"direct">>}, {node, binary:copy(<<"a">>, 256)}],
+             ?BAD_REQUEST),
+    http_put(Config, "/exchanges/%2F/node_name_length_x",
+             [{type, <<"direct">>}, {node, binary:copy(<<"a">>, 1021)}],
+             ?BAD_REQUEST),
+    passed.
+
 publish_fail_test(Config) ->
-    Msg = msg(<<"publish_fail_test">>, [], <<"Hello world">>),
-    http_put(Config, "/queues/%2F/publish_fail_test", #{durable => true}, {group, '2xx'}),
+    Msg = msg(<<"publishing_fails_test">>, [], <<"Hello world">>),
+    http_put(Config, "/queues/%2F/publishing_fails_test", #{durable => true}, {group, '2xx'}),
     http_put(Config, "/users/myuser", [{password, <<"password">>},
                                        {tags, <<"management">>}], {group, '2xx'}),
     http_post(Config, "/exchanges/%2F/amq.default/publish", Msg, "myuser", "password",
               ?NOT_FOUND),
     Msg2 = [{exchange,         <<"">>},
-            {routing_key,      <<"publish_fail_test">>},
+            {routing_key,      <<"publishing_fails_test">>},
             {properties,       [{user_id, <<"foo">>}]},
             {payload,          <<"Hello world">>},
             {payload_encoding, <<"string">>}],
     http_post(Config, "/exchanges/%2F/amq.default/publish", Msg2, ?BAD_REQUEST),
     Msg3 = [{exchange,         <<"">>},
-            {routing_key,      <<"publish_fail_test">>},
+            {routing_key,      <<"publishing_fails_test">>},
             {properties,       []},
             {payload,          [<<"not a string">>]},
             {payload_encoding, <<"string">>}],
     http_post(Config, "/exchanges/%2F/amq.default/publish", Msg3, ?BAD_REQUEST),
     MsgTemplate = [{exchange,         <<"">>},
-                   {routing_key,      <<"publish_fail_test">>},
+                   {routing_key,      <<"publishing_fails_test">>},
                    {payload,          <<"Hello world">>},
                    {payload_encoding, <<"string">>}],
     [http_post(Config, "/exchanges/%2F/amq.default/publish",
                [{properties, [BadProp]} | MsgTemplate], ?BAD_REQUEST)
      || BadProp <- [{priority,   <<"really high">>},
                     {timestamp,  <<"recently">>},
-                    {expiration, 1234}]],
-    http_delete(Config, "/queues/%2F/publish_fail_test", {group, '2xx'}),
+                    {expiration, 1234},
+                    {message_id, binary:copy(<<"a">>, 256)},
+                    {headers,    #{binary:copy(<<"a">>, 256) => <<"v">>}},
+                    {headers,    <<"x">>}]],
+    [] = http_post(Config, "/queues/%2F/publishing_fails_test/get",
+                   [{ackmode,  ack_requeue_false},
+                    {count,    1},
+                    {encoding, auto}], ?OK),
+    http_delete(Config, "/queues/%2F/publishing_fails_test", {group, '2xx'}),
     http_delete(Config, "/users/myuser", {group, '2xx'}),
     passed.
 
@@ -4338,6 +4395,28 @@ global_parameters_names_test(Config) ->
               http_delete(Config, Path, {group, '2xx'}),
               http_get(Config, Path, ?NOT_FOUND)
       end, Params),
+
+    AdminOnlyRead = [{"mqtt_port_to_vhost_mapping", [{<<"1883">>, <<"/">>}]},
+                     {"mqtt_default_vhosts", [{<<"CN=client">>, <<"/">>}]}],
+    lists:foreach(
+      fun({Name, Value}) ->
+              http_put(Config, "/global-parameters/" ++ Name, [{value, Value}], {group, '2xx'})
+      end, AdminOnlyRead),
+    lists:foreach(
+      fun({Name, _}) ->
+              Path = "/global-parameters/" ++ Name,
+              http_get(Config, Path, "policy-admin", "secret", ?NOT_AUTHORISED),
+              #{value := _} = http_get(Config, Path, ?OK)
+      end, AdminOnlyRead),
+    VisibleToPolicymaker = [maps:get(name, P) || P <- http_get(Config, "/global-parameters", "policy-admin", "secret", ?OK)],
+    VisibleToAdmin = [maps:get(name, P) || P <- http_get(Config, "/global-parameters", ?OK)],
+    lists:foreach(
+      fun({Name, _}) ->
+              Bin = list_to_binary(Name),
+              ?assertNot(lists:member(Bin, VisibleToPolicymaker)),
+              ?assert(lists:member(Bin, VisibleToAdmin)),
+              http_delete(Config, "/global-parameters/" ++ Name, {group, '2xx'})
+      end, AdminOnlyRead),
     http_put(Config, "/global-parameters/cluster_tags",
              [{value, maps:get(value, OriginalTags)}], {group, '2xx'}),
 
