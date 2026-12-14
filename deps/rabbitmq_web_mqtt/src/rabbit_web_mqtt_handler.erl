@@ -51,6 +51,7 @@
 -define(CLOSE_SERVER_GOING_DOWN, 1001).
 -define(CLOSE_PROTOCOL_ERROR, 1002).
 -define(CLOSE_UNACCEPTABLE_DATA_TYPE, 1003).
+-define(CLOSE_INTERNAL_ERROR, 1011).
 
 %% cowboy_sub_protcol
 upgrade(Req, Env, Handler, HandlerState) ->
@@ -125,8 +126,8 @@ init(Req, Opts) ->
             end;
         {error, origin_not_allowed} ->
             ?LOG_WARNING("Web MQTT: WebSocket connection rejected, "
-                         "origin not in allow_origins: ~tp",
-                         [cowboy_req:header(<<"origin">>, Req)]),
+                         "origin not in allow_origins: ~0tP",
+                         [cowboy_req:header(<<"origin">>, Req), 10]),
             {ok,
              cowboy_req:reply(403, #{<<"connection">> => <<"close">>}, Req),
              #state{}}
@@ -295,11 +296,6 @@ websocket_info({shutdown, Reason}, #state{conn_name = ConnName} = State) ->
     %% rabbitmq_management plugin requests to close connection.
     ?LOG_INFO("Web MQTT closing connection ~tp: ~tp", [ConnName, Reason]),
     stop(State, ?CLOSE_NORMAL, Reason);
-websocket_info(connection_created, State) ->
-    Infos = infos(?EVENT_KEYS, State),
-    rabbit_core_metrics:connection_created(self(), Infos),
-    rabbit_event:notify(connection_created, Infos),
-    {[], State, hibernate};
 websocket_info({?MODULE, From, {info, Items}}, State) ->
     Infos = infos(Items, State),
     gen:reply(From, Infos),
@@ -339,7 +335,7 @@ terminate(_Reason, _Request,
 
 no_supported_sub_protocol(Protocol, Req) ->
     %% The client MUST include "mqtt" in the list of WebSocket Sub Protocols it offers [MQTT-6.0.0-3].
-    ?LOG_ERROR("Web MQTT: 'mqtt' not included in client offered subprotocols: ~tp", [Protocol]),
+    ?LOG_ERROR("Web MQTT: 'mqtt' not included in client offered subprotocols: ~0tP", [Protocol, 10]),
     {ok,
      cowboy_req:reply(400, #{<<"connection">> => <<"close">>}, Req),
      #state{}}.
@@ -383,8 +379,8 @@ handle_data1(Data, State = #state{socket = Socket,
             case ProcState of
                 connect_packet_unprocessed ->
                     %% Pass the proxy-aware socket so the processor resolves the ends from it
-                    case rabbit_mqtt_processor:init(Packet, Socket,
-                                                    ConnName, fun send_reply/1) of
+                    EventInfos = fun(PState) -> infos(?EVENT_KEYS, State#state{proc_state = PState}) end,
+                    case rabbit_mqtt_processor:init(Packet, Socket, ConnName, fun send_reply/1, EventInfos) of
                         {ok, ProcState1} ->
                             ?LOG_INFO("Accepted Web MQTT connection ~ts for client ID ~ts",
                                       [ConnName, rabbit_mqtt_processor:info(client_id, ProcState1)]),
@@ -392,6 +388,8 @@ handle_data1(Data, State = #state{socket = Socket,
                             handle_data1(
                               Rest, State#state{parse_state = ParseState1,
                                                 proc_state = ProcState1});
+                        {error, _Reason, ProcState1} ->
+                            stop({false, State#state{proc_state = ProcState1}}, ?CLOSE_INTERNAL_ERROR, <<>>);
                         {error, Reason} ->
                             ?LOG_ERROR("Rejected Web MQTT connection ~ts: ~p", [ConnName, Reason]),
                             self() ! {stop, ?CLOSE_PROTOCOL_ERROR, connect_packet_rejected,
@@ -399,19 +397,25 @@ handle_data1(Data, State = #state{socket = Socket,
                             {[], State}
                     end;
                 _ ->
-                    case rabbit_mqtt_processor:process_packet(Packet, ProcState) of
+                    try rabbit_mqtt_processor:process_packet(Packet, ProcState) of
                         {ok, ProcState1} ->
                             handle_data1(
                               Rest,
                               State#state{parse_state = ParseState1,
                                           proc_state = ProcState1});
-                        {error, Reason, _} ->
-                            stop_mqtt_protocol_error(State, Reason, ConnName);
-                        {stop, {disconnect, server_initiated}, _} ->
+                        {error, Reason, ProcState1} ->
+                            stop_mqtt_protocol_error(State#state{proc_state = ProcState1},
+                                                     Reason, ConnName);
+                        {stop, {disconnect, server_initiated}, ProcState1} ->
                             defer_close(?CLOSE_PROTOCOL_ERROR),
-                            {[], State};
+                            {[], State#state{proc_state = ProcState1}};
                         {stop, {disconnect, {client_initiated, SendWill}}, ProcState1} ->
                             stop({SendWill, State#state{proc_state = ProcState1}})
+                    catch
+                        Class:Reason:Stacktrace ->
+                            ?LOG_ERROR("Web MQTT packet processing failed on connection ~ts: ~p:~0tP ~0tP",
+                                       [ConnName, Class, Reason, 10, Stacktrace, 10]),
+                            stop(State, ?CLOSE_INTERNAL_ERROR, <<>>)
                     end
             end;
         {error, {disconnect_reason_code, ReasonCode}} ->

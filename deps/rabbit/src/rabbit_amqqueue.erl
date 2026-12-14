@@ -82,6 +82,7 @@
 -include_lib("khepri/include/khepri.hrl").
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include("amqqueue.hrl").
+-include("rabbit_stream_queue.hrl").
 -include_lib("kernel/include/logger.hrl").
 
 -define(INTEGER_ARG_TYPES, [byte, short, signedint, long,
@@ -1124,6 +1125,10 @@ check_max_age_arg({longstr, Val}, _Args) ->
 check_max_age_arg({Type,    _}, _Args) ->
     {error, {unacceptable_type, Type}}.
 
+check_max_age(<<"0", Rest/binary>>) ->
+    check_max_age(Rest);
+check_max_age(MaxAge) when byte_size(MaxAge) > ?MAX_AGE_ARG_BYTES ->
+    {error, invalid_max_age};
 check_max_age(MaxAge) ->
     case re:run(MaxAge, "(^[0-9]+)(.*)", [{capture, all_but_first, list}]) of
         {match, [Value, Unit]} ->

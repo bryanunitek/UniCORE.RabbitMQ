@@ -11,6 +11,7 @@
 
 -export([initial_state/2,
          process_frame/2,
+         connection_created/2,
          flush_and_die/1,
          info/2,
          is_authenticated/1,
@@ -44,6 +45,7 @@
 
 -define(QUEUE, lqueue).
 -define(MAX_PERMISSION_CACHE_SIZE, 12).
+-define(DEFAULT_MAX_PREFETCH_COUNT, 4000).
 -define(MAX_TRANSACTIONS, 16).
 -define(MAX_TRANSACTION_ACTIONS, 1024).
 -define(MAX_TRANSACTION_BODY_BYTES, 128 * 1024 * 1024).
@@ -191,8 +193,15 @@ initial_state(Configuration,
        pending_receipts    = gb_trees:empty()
       }.
 
+connection_created(State, Infos) ->
+    ok = rabbit_connection_tracking:connection_created(Infos),
+    logger:update_process_metadata(
+      #{connection => adapter_name(State),
+        vhost => info(vhost, State),
+        user => info(user, State)}).
+
 -spec process_frame(#stomp_frame{}, #state{}) ->
-          process_frame_result().
+          process_frame_result() | {connected, #state{}, {non_neg_integer(), non_neg_integer()}, fun(() -> process_frame_result())}.
 process_frame(Frame = #stomp_frame{command = Command}, State) ->
     command({Command, Frame}, State).
 
@@ -283,11 +292,9 @@ command(Request, State = #state{user = undefined,
                                 cfg = #cfg{
                                          implicit_connect = true}}) ->
 
-    case process_connect(implicit, #stomp_frame{headers = #{}}, State) of
+    case process_connect({implicit, Request}, #stomp_frame{headers = #{}}, State) of
         {ok, State1 = #state{user = undefined}} ->
             {stop, normal, State1};
-        {ok, State1 = #state{user = _User}} ->
-            command(Request, State1);
         Res -> Res
     end;
 
@@ -345,6 +352,8 @@ process_request(ProcessFun, SuccessFun, State) ->
                              {Class, Reason}, State)
           end,
     case Res of
+        {connected, _, _, _} ->
+            Res;
         {ok, Frame, NewState} ->
             _ = case Frame of
                     none -> ok;
@@ -371,7 +380,7 @@ process_connect(Implicit, Frame,
     PeerIp = ConnInfo#conn_info.peer_host,
     process_request(
       fun(StateN) ->
-              Res1 = maybe
+              maybe
                   ok ?= check_node_connection_limit(),
                   {ok, Version} ?= negotiate_version(Frame),
                   ProtoVer = stomp_proto_ver(Version),
@@ -389,7 +398,6 @@ process_connect(Implicit, Frame,
                                                           auth_login = Username}},
                   {Username, AuthProps} = auth_props_for_creds(Creds, StateN1),
                   {ok, User} ?= rabbit_access_control:check_user_login(Username, AuthProps),
-                  rabbit_access_control:clear_max_heap_size(),
                   #user{username = AuthUsername} = User,
                   ok ?= check_vhost_exists(VHost, AuthUsername, PeerIp),
                   {ok, AuthzCtx} ?= check_vhost_access(VHost, User, PeerIp),
@@ -417,17 +425,19 @@ process_connect(Implicit, Frame,
                                 false -> Headers0#{?HEADER_SERVER => iolist_to_binary(server_header())}
                             end,
 
-                  Res = ok("CONNECTED", Headers,
-                           [],
-                           StateN1#state{cfg = StateN1#state.cfg#cfg{
-                                                               session_id  = SessionId,
-                                                               version     = Version,
-                                                               trace_state = TraceState,
-                                                               msg_interceptor_ctx = MsgIcptCtx
-                                                              },
-                                         user = User,
-                                         authz_ctx = AuthzCtx}),
-                  Res
+                  rabbit_access_control:clear_max_heap_size(),
+
+                  Connected = StateN1#state{cfg = StateN1#state.cfg#cfg{
+                                                     session_id = SessionId, version = Version,
+                                                     trace_state = TraceState, msg_interceptor_ctx = MsgIcptCtx},
+                                            user = User, authz_ctx = AuthzCtx},
+                  Continue = case Implicit of
+                                 no_implicit ->
+                                     fun() -> {ok, send_frame("CONNECTED", Headers, [], Connected)} end;
+                                 {implicit, Request} ->
+                                     fun() -> command(Request, Connected) end
+                             end,
+                  {connected, Connected, {SendTimeout div 1000, ReceiveTimeout div 1000}, Continue}
               else
                   {error, no_common_version} ->
                       error("Version mismatch",
@@ -467,22 +477,6 @@ process_connect(Implicit, Frame,
                       error("Bad CONNECT",
                             "Connection refused: node connection limit reached",
                             State)
-              end,
-              case {Res1, Implicit} of
-                  %% Success (Implicit)
-                  %% Update state without sending a CONNECTED frame
-                  {{ok, _, StateN2}, implicit} ->
-                      self() ! connection_created,
-                      ok(StateN2);
-                  %% Success (Explicit)
-                  %% Return the CONNECTED frame and update state
-                  {{ok, _, _}, _} ->
-                      self() ! connection_created,
-                      Res1;
-                  %% Failure (Authentication, quotas, etc.)
-                  %% Do NOT emit connection_created
-                  {ErrorRes, _} ->
-                      ErrorRes
               end
       end,
       State).
@@ -726,8 +720,8 @@ cancel_subscription({ok, ConsumerTag, Description}, Frame,
         error ->
             error("No subscription found",
                   "UNSUBSCRIBE must refer to an existing subscription.~n"
-                  "Subscription to ~tp not found.~n",
-                  [Description],
+                  "Subscription to ~0tP not found.~n",
+                  [Description, 10],
                   State);
         {ok, Subscription = #subscription{queue_name = Queue}} ->
 
@@ -901,15 +895,28 @@ server_header() ->
     {ok, Version} = application:get_key(rabbit, vsn),
     rabbit_misc:format("~ts/~ts", [Product, Version]).
 
-do_subscribe(Destination, DestHdr, Frame,
-             State0 = #state{subscriptions = Subs,
-                             cfg = #cfg{default_topic_exchange = DfltTopicEx},
-                             queue_consumers = QCons}) ->
+do_subscribe(Destination, DestHdr, Frame, State0) ->
     check_subscription_access(Destination, State0),
 
     {ok, {_Global, DefaultPrefetch}} = application:get_env(rabbit, default_consumer_prefetch),
-    Prefetch =
-        rabbit_stomp_frame:integer_header(Frame, ?HEADER_PREFETCH_COUNT, DefaultPrefetch),
+    MaxPrefetch = application:get_env(rabbitmq_stomp, max_prefetch_count,
+                                      ?DEFAULT_MAX_PREFETCH_COUNT),
+    case rabbit_stomp_frame:integer_header(Frame, ?HEADER_PREFETCH_COUNT) of
+        {ok, Prefetch} when Prefetch > MaxPrefetch ->
+            error("Invalid header",
+                  "~ts must not exceed ~b, got ~b",
+                  [?HEADER_PREFETCH_COUNT, MaxPrefetch, Prefetch],
+                  State0);
+        {ok, Prefetch} ->
+            do_subscribe(Destination, DestHdr, Frame, Prefetch, State0);
+        not_found ->
+            do_subscribe(Destination, DestHdr, Frame, DefaultPrefetch, State0)
+    end.
+
+do_subscribe(Destination, DestHdr, Frame, Prefetch,
+             State0 = #state{subscriptions = Subs,
+                             cfg = #cfg{default_topic_exchange = DfltTopicEx},
+                             queue_consumers = QCons}) ->
     %% io:format("Prefetch: ~p~n", [Prefetch]),
     {AckMode, IsMulti} = rabbit_stomp_util:ack_mode(Frame),
     Arguments = subscribe_arguments(Frame),
@@ -1635,8 +1642,8 @@ with_transaction(Transaction, State, Fun) ->
     case get({transaction, Transaction}) of
         undefined ->
             error("Bad transaction",
-                  "Invalid transaction identifier: ~tp~n",
-                  [Transaction],
+                  "Invalid transaction identifier: ~0tP~n",
+                  [Transaction, 10],
                   State);
         Actions ->
             Fun(Actions, State)
@@ -1804,11 +1811,6 @@ build_subscription_id(Frame) ->
 
 ok(State) ->
     {ok, none, State}.
-
-ok(Command, Headers, BodyFragments, State) ->
-    {ok, #stomp_frame{command     = Command,
-                      headers     = Headers,
-                      body_iolist_rev = lists:reverse(BodyFragments)}, State}.
 
 amqp_death(ErrorName, Explanation, State) when is_atom(ErrorName) ->
     ErrorDesc = rabbit_misc:format("~ts", [Explanation]),

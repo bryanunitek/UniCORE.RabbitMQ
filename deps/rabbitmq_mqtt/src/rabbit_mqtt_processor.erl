@@ -6,7 +6,7 @@
 %%
 -module(rabbit_mqtt_processor).
 
--export([info/2, init/4, process_packet/2,
+-export([info/2, init/5, process_packet/2,
          terminate/3, handle_pre_hibernate/0,
          handle_down/2, handle_queue_event/2,
          proto_version_tuple/1, throttle/2, format_status/1,
@@ -16,6 +16,7 @@
 -ifdef(TEST).
 -export([get_vhost_username/1,
          get_vhost/3,
+         get_vhost/4,
          get_vhost_from_user_mapping/2]).
 -endif.
 
@@ -115,15 +116,17 @@
 
 -opaque state() :: #state{}.
 
-%% NB: If init/4 returns an error, it must clean up itself because terminate/3 will not be called.
+%% NB: If init/5 returns `{error, Reason}`, it must clean up itself because terminate/3 will not be called.
 -spec init(ConnectPacket :: mqtt_packet(),
            Socket :: rabbit_net:socket() | rabbit_net:proxy_socket(),
            ConnectionName :: binary(),
-           SendFun :: send_fun()) ->
-    {ok, state()} | {error, {socket_ends, any()} | reason_code()}.
+           SendFun :: send_fun(),
+           EventInfos :: fun((state()) -> rabbit_event:event_props())) ->
+    {ok, state()} | {error, {socket_ends, any()} | reason_code()} |
+    {error, {send_failed, term()} | registration_failed, state()}.
 init(#mqtt_packet{fixed = #mqtt_packet_fixed{type = ?CONNECT},
                   variable = ConnectPacket},
-     Socket, ConnName, SendFun) ->
+     Socket, ConnName, SendFun, EventInfos) ->
     %% Check whether peer closed the connection.
     %% For example, this can happen when connection was blocked because of resource
     %% alarm and client therefore disconnected due to client side CONNACK timeout.
@@ -131,7 +134,7 @@ init(#mqtt_packet{fixed = #mqtt_packet_fixed{type = ?CONNECT},
     %% for the rest of the connection where the raw socket is expected.
     case rabbit_net:socket_ends(Socket, inbound) of
         {ok, SocketEnds} ->
-            process_connect(ConnectPacket, rabbit_net:unwrap_socket(Socket), ConnName, SendFun, SocketEnds);
+            process_connect(ConnectPacket, rabbit_net:unwrap_socket(Socket), ConnName, SendFun, SocketEnds, EventInfos);
         {error, Reason} ->
             {error, {socket_ends, Reason}}
     end.
@@ -146,7 +149,7 @@ process_connect(
      keep_alive = KeepaliveSecs,
      props = ConnectProps,
      will_props = WillProps} = Packet,
-  Socket, ConnName0, SendFun, {PeerIp, PeerPort, Ip, Port}) ->
+  Socket, ConnName0, SendFun, {PeerIp, PeerPort, Ip, Port}, EventInfos) ->
     ?LOG_DEBUG("Received a CONNECT, client ID: ~s, username: ~s, clean start: ~s, "
                "protocol version: ~p, keepalive: ~p, property names: ~p",
                [ClientId0, Username0, CleanStart, ProtoVer, KeepaliveSecs, maps:keys(ConnectProps)]),
@@ -192,7 +195,7 @@ process_connect(
         {ok, ClientId1} ?= extract_client_id_from_certificate(ClientId0, Socket),
         {ok, ClientId} ?= ensure_client_id(ClientId1, CleanStart, ProtoVer),
         {ok, Username1, Password} ?= check_credentials(Username0, Password0, SslLoginName, PeerIp),
-        {VHostPickedUsing, {VHost, Username2}} = get_vhost(Username1, SslLoginName, Port),
+        {VHostPickedUsing, {VHost, Username2}} = get_vhost(Username1, Password, SslLoginName, Port),
         ?LOG_DEBUG("MQTT connection ~s picked vhost using ~s", [ConnName0, VHostPickedUsing]),
         ok ?= check_vhost_exists(VHost, Username2, PeerIp),
         ok ?= check_vhost_alive(VHost),
@@ -273,8 +276,19 @@ process_connect(
                         _ ->
                             Props0
                     end,
-            send_conn_ack(?RC_SUCCESS, SessPresent, ProtoVer, SendFun, MaxPacketSize, Props),
-            {ok, State};
+            try
+                Infos = lists:keyreplace(timeout, 1, EventInfos(State), {timeout, KeepaliveSecs}),
+                ok = rabbit_connection_tracking:connection_created(Infos),
+                send_conn_ack(?RC_SUCCESS, SessPresent, ProtoVer, SendFun, MaxPacketSize, Props),
+                {ok, State}
+            catch
+                throw:{send_failed, Reason} ->
+                    {error, {send_failed, Reason}, State};
+                Class:Reason:Stacktrace ->
+                    ?LOG_ERROR("MQTT login failed on connection ~ts: ~p:~0tP ~0tP",
+                               [ConnName0, Class, Reason, 10, Stacktrace, 10]),
+                    {error, registration_failed, State}
+            end;
         {error, ConnectReasonCode} = Err
           when is_integer(ConnectReasonCode) ->
             %% If a server sends a CONNACK packet containing a non-zero return
@@ -345,7 +359,6 @@ process_connect(State0) ->
         {ok, SessPresent, State2} ?= handle_clean_start_qos1(QoS0SessPresent, State1),
         {ok, State} ?= init_subscriptions(SessPresent, State2),
         rabbit_networking:register_non_amqp_connection(self()),
-        self() ! connection_created,
         {ok, SessPresent, State}
     else
         {error, _} = Error ->
@@ -492,17 +505,23 @@ process_request(?SUBSCRIBE,
          (#mqtt_subscription{topic_filter = TopicFilter,
                              options = Opts0 = #mqtt_subscription_opts{
                                                   qos = Qos0,
-                                                  retain_handling = Rh}},
+                                                  retain_handling = RetainHandling}},
           {L0, R0, S0}) ->
               QoS = maybe_downgrade_qos(Qos0),
               Opts = Opts0#mqtt_subscription_opts{qos = QoS},
               L = [QoS | L0],
-              R1 = [{TopicFilter, QoS} | R0],
+              SubscriptionExists = maps:is_key(TopicFilter, S0#state.subscriptions),
+              SendRetained = case RetainHandling of
+                                 0 -> true;
+                                 1 -> not SubscriptionExists;
+                                 2 -> false
+                             end,
+              R = case SendRetained of
+                      true -> [{TopicFilter, QoS} | R0];
+                      false -> R0
+                  end,
               case S0#state.subscriptions of
                   #{TopicFilter := Opts} ->
-                      R = if Rh =:= 0 -> R1;
-                             Rh > 0 -> R0
-                          end,
                       {L, R, S0};
                   _ ->
                       maybe
@@ -514,9 +533,6 @@ process_request(?SUBSCRIBE,
                           Subs = maps:put(TopicFilter, Opts, S0#state.subscriptions),
                           S1 = S0#state{subscriptions = Subs},
                           maybe_increment_consumer(S0, S1),
-                          R = if Rh < 2 -> R1;
-                                 Rh =:= 2 -> R0
-                              end,
                           case self_consumes(Q) of
                               false ->
                                   case consume(Q, QoS, S1) of
@@ -1235,10 +1251,15 @@ ensure_credential_expiry_timer(User = #user{username = Username}, PeerIp) ->
             end
     end.
 
+get_vhost(UserBin, none, SslLoginName, Port) ->
+    get_vhost_ssl(UserBin, SslLoginName, Port, undefined);
+get_vhost(UserBin, _Password, SslLoginName, Port) ->
+    get_vhost(UserBin, SslLoginName, Port).
+
 get_vhost(UserBin, none, Port) ->
     get_vhost_no_ssl(UserBin, Port);
 get_vhost(UserBin, SslLogin, Port) ->
-    get_vhost_ssl(UserBin, SslLogin, Port).
+    get_vhost_ssl(UserBin, SslLogin, Port, get_vhost_username(UserBin)).
 
 get_vhost_no_ssl(UserBin, Port) ->
     case get_vhost_username(UserBin) of
@@ -1254,16 +1275,16 @@ get_vhost_no_ssl(UserBin, Port) ->
             {vhost_in_username, VHostUser}
     end.
 
-get_vhost_ssl(UserBin, SslLoginName, Port) ->
+get_vhost_ssl(UserBin, SslLoginName, Port, VHostUser) ->
     case get_vhost_from_user_mapping(SslLoginName) of
         undefined ->
             case get_vhost_from_port_mapping(Port) of
                 undefined ->
-                    case get_vhost_username(UserBin) of
+                    case VHostUser of
                         undefined ->
                             VhostFromConfig = rabbit_mqtt_util:env(vhost),
                             {plugin_configuration_or_default_vhost, {VhostFromConfig, UserBin}};
-                        VHostUser ->
+                        _ ->
                             {vhost_in_username, VHostUser}
                     end;
                 VHostFromPortMapping ->
@@ -1424,26 +1445,48 @@ ensure_queue(QoS, State) ->
         {ok, _Q} = Ok ->
             Ok;
         {error, {resource_locked, Q}} ->
-            QName = amqqueue:get_name(Q),
-            ?LOG_DEBUG("MQTT deleting exclusive ~s owned by ~p",
-                       [rabbit_misc:rs(QName), ?amqqueue_v2_field_exclusive_owner(Q)]),
-            case delete_queue(QName, State) of
-                ok ->
-                    create_queue(QoS, State);
-                {error, _} = Err ->
-                    Err;
-                {protocol_error, _, _, _} = Err ->
-                    {error, Err}
-            end;
+            replace_queue(Q, QoS, State);
         {error, not_found} ->
-            create_queue(QoS, State)
+            case create_queue(QoS, State) of
+                %% The old connection of the same client ID can declare the queue
+                %% after the lookup, before it closes.
+                {error, {resource_locked, Q}} ->
+                    replace_queue(Q, QoS, State);
+                Result ->
+                    Result
+            end
+    end.
+
+replace_queue(Q, QoS, State) ->
+    QName = amqqueue:get_name(Q),
+    ?LOG_DEBUG("MQTT deleting exclusive ~s owned by ~p",
+               [rabbit_misc:rs(QName), ?amqqueue_v2_field_exclusive_owner(Q)]),
+    case delete_queue(QName, State) of
+        ok ->
+            case create_queue(QoS, State) of
+                {error, {resource_locked, _}} ->
+                    ?LOG_WARNING("MQTT could not declare ~ts due to a concurrent declaration by another connection",
+                                 [rabbit_misc:rs(QName)]),
+                    {error, queue_declare};
+                Result ->
+                    Result
+            end;
+        {error, _} = Err ->
+            Err;
+        {protocol_error, _, _, _} = Err ->
+            {error, Err}
     end.
 
 create_queue(Qos, State = #state{cfg = #cfg{session_expiry_interval_secs = SessionExpiry}}) ->
     Owner = queue_owner(SessionExpiry),
     Args = queue_args(Qos, SessionExpiry),
     Type = queue_type(Qos, SessionExpiry, Args),
-    create_queue(Qos, Owner, Args, Type, State).
+    case create_queue(Qos, Owner, Args, Type, State) of
+        {error, {existing, Q}} ->
+            {ok, Q};
+        Result ->
+            Result
+    end.
 
 create_queue(QNamePart, QOwner, QArgs, QType,
              #state{cfg = #cfg{
@@ -1490,6 +1533,10 @@ create_queue(QNamePart, QOwner, QArgs, QType,
             {error, queue_limit_exceeded, Reason, ReasonArgs} ->
                 ?LOG_ERROR(Reason, ReasonArgs),
                 {error, queue_limit_exceeded};
+            {existing, Q} when ?amqqueue_exclusive_owner_is_pid(Q) ->
+                {error, {resource_locked, Q}};
+            {existing, Q} when ?amqqueue_exclusive_owner_is(Q, none) ->
+                {error, {existing, Q}};
             Other ->
                 ?LOG_ERROR("Failed to declare ~s: ~p",
                            [rabbit_misc:rs(QName), Other]),
@@ -1947,6 +1994,10 @@ maybe_send_will(
                 {error, access_refused = Reason} ->
                     log_delayed_will_failure(Topic, ClientId, Reason)
             end;
+        {error, {_, Q}} when ?is_amqqueue(Q) ->
+            ?LOG_ERROR("The delayed Will Message of MQTT client ID ~ts will not be sent "
+                       "because another connection with the same client ID already uses ~ts",
+                       [ClientId, rabbit_misc:rs(amqqueue:get_name(Q))]);
         {error, Reason} ->
             log_delayed_will_failure(Topic, ClientId, Reason)
     end;

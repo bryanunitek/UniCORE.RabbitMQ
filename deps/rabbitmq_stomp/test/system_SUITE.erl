@@ -108,6 +108,7 @@ groups() ->
         transaction_body_limit,
         transaction_body_limit_is_released,
         commit_of_failed_transaction_has_no_receipt,
+        commit_of_unknown_long_transaction_id,
         send_unroutable_with_receipt,
         global_counters,
         global_counters_after_close,
@@ -130,6 +131,7 @@ groups() ->
                 declare_with_invalid_argument_is_refused,
                 topic_subscription_with_queue_type,
                 malformed_durable_is_refused,
+                prefetch_count_above_limit_is_refused,
                 stream_subscription_with_auto_ack_creates_no_queue,
                 failed_subscription_deletes_only_its_own_queue,
                 failed_binding_deletes_new_queue,
@@ -427,6 +429,14 @@ commit_of_failed_transaction_has_no_receipt(Config) ->
     ?assertEqual(<<"not_found">>, maps:get(<<"message">>, Hdrs)),
     ?assertEqual([], Buffered),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 30_000)).
+
+commit_of_unknown_long_transaction_id(Config) ->
+    Client = ?config(stomp_client, Config),
+    rabbit_stomp_client:send(
+      Client, 'COMMIT', [{<<"transaction">>, binary:copy(<<1>>, 100_000)}]),
+    {ok, _, Hdrs, Body} = stomp_receive(Client, 'ERROR'),
+    ?assertEqual(<<"Bad transaction">>, maps:get(<<"message">>, Hdrs)),
+    ?assert(iolist_size(Body) < 256).
 
 send_unroutable_with_receipt(Config) ->
     Version = ?config(version, Config),
@@ -2383,6 +2393,24 @@ malformed_durable_is_refused(Config) ->
                                                   {<<"durable">>, <<"maybe">>}]),
               ?assertEqual(<<"precondition_failed">>, maps:get(<<"message">>, Hdrs)),
               ?assertEqual([], queue_types(Config, VHost))
+      end).
+
+prefetch_count_above_limit_is_refused(Config) ->
+    with_dqt_vhost(
+      Config, ?FUNCTION_NAME, <<"classic">>,
+      fun(Client, VHost) ->
+              Hdrs = dqt_subscribe_error(Client, [{<<"destination">>, <<"/queue/dqt-q">>},
+                                                  {<<"ack">>, <<"client">>},
+                                                  {<<"prefetch-count">>, <<"4001">>}]),
+              ?assertEqual(<<"Invalid header">>, maps:get(<<"message">>, Hdrs)),
+              ?assertEqual([], queue_types(Config, VHost)),
+
+              Client1 = connect_to_vhost(Config, VHost),
+              {ok, _, _, _} = dqt_subscribe(Client1, [{<<"id">>, <<"0">>},
+                                                      {<<"destination">>, <<"/queue/dqt-q">>},
+                                                      {<<"ack">>, <<"client">>},
+                                                      {<<"prefetch-count">>, <<"4000">>}]),
+              ?assertEqual(1, length(queue_types(Config, VHost)))
       end).
 
 stream_subscription_with_auto_ack_creates_no_queue(Config) ->
